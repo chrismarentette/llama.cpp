@@ -168,6 +168,7 @@ common_chat_msg task_result_state::update_chat_msg(
     auto msg_prv_copy = chat_msg;
     //SRV_DBG("Parsing chat message: %s\n", generated_text.c_str());
     common_chat_msg new_msg;
+    bool parse_failed = false;
     try {
         new_msg = common_chat_parse(generated_text, is_partial, chat_parser_params);
     } catch (const std::exception & e) {
@@ -175,6 +176,7 @@ common_chat_msg task_result_state::update_chat_msg(
         // reaches the parser. Hand the raw text back as content instead of failing the request (issue #17).
         SRV_WRN("chat parse failed (%s); returning the raw text as content:\n=== BEGIN ===\n%s\n=== END ===\n",
                 e.what(), generated_text.c_str());
+        parse_failed    = true;
         new_msg.role    = "assistant";
         new_msg.content = generated_text;
     }
@@ -189,10 +191,34 @@ common_chat_msg task_result_state::update_chat_msg(
         diffs.clear();
         return chat_msg;
     }
+    // Defensive guard for string_diff (common/chat.cpp): if a parse fallback (or re-parse) produces content that
+    // diverges from the already-streamed prefix (e.g. reasoning was previously stripped from generated_text),
+    // compute_diffs throws "Invalid diff". Hold partial deltas or preserve the streamed prefix on final.
+    if (!msg_prv_copy.content.empty() && !new_msg.content.empty() &&
+        new_msg.content.rfind(msg_prv_copy.content, 0) != 0 &&
+        msg_prv_copy.content.rfind(new_msg.content, 0) != 0) {
+        SRV_WRN("%s chat parse content diverged from streamed prefix%s; %s",
+                is_partial ? "partial" : "final",
+                parse_failed ? " after parse fallback" : "",
+                is_partial ? "holding the delta" : "preserving streamed prefix");
+        if (is_partial || text_added.empty()) {
+            diffs.clear();
+            return chat_msg;
+        }
+        new_msg = msg_prv_copy;
+        new_msg.content += text_added;
+    }
     if (!new_msg.empty()) {
         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+        std::vector<common_chat_msg_diff> all_diffs;
+        try {
+            all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, new_msg);
+        } catch (const std::exception & e) {
+            SRV_WRN("compute_diffs failed (%s); preserving previous chat message", e.what());
+            diffs.clear();
+            return chat_msg;
+        }
         chat_msg = new_msg;
-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
 
         if (!filter_tool_calls) {
             diffs = std::move(all_diffs);
