@@ -1548,7 +1548,11 @@ common_chat_msg common_chat_peg_parse(const common_peg_arena &          src_pars
 
     //LOG_DBG("Parsing PEG input with format %s: %s\n", common_chat_format_name(params.format), effective_input.c_str());
 
-    common_peg_parse_flags flags = COMMON_PEG_PARSE_FLAG_LENIENT;
+    // UnbiasedStrata: only use LENIENT during partial/streaming parses. Upstream llama.cpp
+    // commit 451ef0843 (b8243, PR #20191) set LENIENT unconditionally, which silently turns
+    // a truncated final tool call or unexpected EOF into NEED_MORE_INPUT -> empty success.
+    // On final parse (!is_partial), parse strictly so truncated/malformed output fails loudly.
+    common_peg_parse_flags flags = is_partial ? COMMON_PEG_PARSE_FLAG_LENIENT : COMMON_PEG_PARSE_FLAG_NONE;
     if (params.debug) {
         flags |= COMMON_PEG_PARSE_FLAG_DEBUG;
     }

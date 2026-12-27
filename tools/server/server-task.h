@@ -123,6 +123,11 @@ struct task_result_state {
     const std::string oai_resp_message_id;
     std::string oai_resp_fc_id; // function call ID for current args delta
 
+    // UnbiasedStrata: set when a final (!is_partial) parse failed or yielded empty content
+    // + no tool_calls despite a non-whitespace unparsed tail after reasoning (id:ee0a48).
+    bool final_parse_incomplete = false;
+    bool final_parse_rescued    = false;
+
     task_result_state(const common_chat_parser_params & chat_parser_params);
 
     // parse partial tool calls and update the internal state
@@ -317,6 +322,10 @@ struct completion_token_output {
 
 };
 
+struct server_task_result_cmpl_final;
+uint64_t strata_empty_final_total();
+void strata_record_final_parse(const server_task_result_cmpl_final & res, const task_result_state & state);
+
 struct server_task_result_cmpl_final : server_task_result {
     std::string content;
     llama_tokens tokens;
@@ -350,6 +359,7 @@ struct server_task_result_cmpl_final : server_task_result {
 
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
+    bool final_parse_incomplete = false; // UnbiasedStrata (id:ee0a48): force non-stop finish_reason
 
     // for OpenAI Responses API
     std::string oai_resp_id;
@@ -365,10 +375,13 @@ struct server_task_result_cmpl_final : server_task_result {
     virtual void update(task_result_state & state) override {
         is_updated = true;
         oaicompat_msg = state.update_chat_msg(content, false, oaicompat_msg_diffs);
+        final_parse_incomplete = state.final_parse_incomplete;
 
         oai_resp_id = state.oai_resp_id;
         oai_resp_reasoning_id = state.oai_resp_reasoning_id;
         oai_resp_message_id = state.oai_resp_message_id;
+
+        strata_record_final_parse(*this, state);
     }
 
     json to_json_non_oaicompat();
@@ -415,6 +428,7 @@ struct server_task_result_cmpl_partial : server_task_result {
     std::string        oaicompat_cmpl_id;
     std::vector<common_chat_msg_diff> oaicompat_msg_diffs; // to be populated by update()
     bool is_updated = false;
+    bool final_parse_incomplete = false; // UnbiasedStrata (id:ee0a48): force non-stop finish_reason
 
     // Streaming state copied from task_result_state for this chunk
     bool thinking_block_started = false;

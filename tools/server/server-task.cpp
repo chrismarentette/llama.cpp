@@ -10,7 +10,77 @@
 #include "speculative.h"
 #include "server-common.h"
 
+#include <atomic>
+#include <cctype>
 #include <sstream>
+#include <string_view>
+
+namespace {
+
+constexpr size_t STRATA_RAW_TAIL_LOG_CAP = 8192;
+
+std::atomic<uint64_t> g_strata_empty_final_total{0};
+
+bool has_non_whitespace(std::string_view s) {
+    for (unsigned char c : s) {
+        if (!std::isspace(c)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string cap_for_warn(std::string_view s, size_t cap = STRATA_RAW_TAIL_LOG_CAP) {
+    if (s.size() <= cap) {
+        return std::string(s);
+    }
+    return std::string(s.substr(0, cap)) + "\n... [truncated; total " + std::to_string(s.size()) + " bytes]";
+}
+
+// Strip the parsed reasoning_content (and an immediately following closing thinking tag, if any)
+// from generated_text to expose any unconsumed non-reasoning tail.
+std::string_view unparsed_tail_after_reasoning(
+        std::string_view generated_text,
+        std::string_view reasoning_content) {
+    if (reasoning_content.empty()) {
+        return generated_text;
+    }
+    static constexpr std::string_view k_close_tags[] = {
+        "</think>", "</thought>", "</mm:think>", "[/THINK]", "<channel|>", "<|end|>",
+    };
+    std::string_view needle = reasoning_content;
+    while (!needle.empty() && std::isspace(static_cast<unsigned char>(needle.back()))) {
+        needle.remove_suffix(1);
+    }
+    std::string_view tail = generated_text;
+    const size_t pos = needle.empty() ? std::string_view::npos : tail.find(needle);
+    if (pos == std::string_view::npos) {
+        for (const std::string_view tag : k_close_tags) {
+            const size_t tpos = tail.find(tag);
+            if (tpos != std::string_view::npos) {
+                return tail.substr(tpos + tag.size());
+            }
+        }
+        return tail;
+    }
+    tail.remove_prefix(pos + needle.size());
+    while (!tail.empty() && std::isspace(static_cast<unsigned char>(tail.front()))) {
+        tail.remove_prefix(1);
+    }
+    for (const std::string_view tag : k_close_tags) {
+        if (tail.size() >= tag.size() && tail.substr(0, tag.size()) == tag) {
+            tail.remove_prefix(tag.size());
+            break;
+        }
+    }
+    return tail;
+}
+
+} // namespace
+
+uint64_t strata_empty_final_total() {
+    return g_strata_empty_final_total.load(std::memory_order_relaxed);
+}
 
 //
 // task_params
@@ -175,10 +245,36 @@ common_chat_msg task_result_state::update_chat_msg(
         // UnbiasedStrata: the engine samples unconstrained (the tool grammar is parsing-only), so a malformed call
         // reaches the parser. Hand the raw text back as content instead of failing the request (issue #17).
         SRV_WRN("chat parse failed (%s); returning the raw text as content:\n=== BEGIN ===\n%s\n=== END ===\n",
-                e.what(), generated_text.c_str());
+                e.what(), cap_for_warn(generated_text).c_str());
         parse_failed    = true;
         new_msg.role    = "assistant";
-        new_msg.content = generated_text;
+        if (!msg_prv_copy.reasoning_content.empty()) {
+            // Preserve already-streamed reasoning_content so compute_diffs does not throw on shrinkage.
+            new_msg.reasoning_content = msg_prv_copy.reasoning_content;
+            const std::string_view raw_tail = unparsed_tail_after_reasoning(generated_text, msg_prv_copy.reasoning_content);
+            new_msg.content = has_non_whitespace(raw_tail) ? std::string(raw_tail) : generated_text;
+        } else {
+            new_msg.content = generated_text;
+        }
+        if (!is_partial) {
+            final_parse_incomplete = true;
+            final_parse_rescued    = true;
+        }
+    }
+    if (!is_partial && !parse_failed &&
+        new_msg.tool_calls.empty() && !has_non_whitespace(new_msg.content)) {
+        // UnbiasedStrata (id:ee0a48): never silently drop unconsumed non-whitespace output on final parse
+        // (e.g. an optional tool-call rule matching 0 times on a truncated or malformed <tool_call> tail).
+        const std::string_view raw_tail = unparsed_tail_after_reasoning(generated_text, new_msg.reasoning_content);
+        if (has_non_whitespace(raw_tail)) {
+            SRV_WRN("final chat parse yielded empty content and no tool calls with non-whitespace tail (%zu bytes); "
+                    "surfacing raw tail as content and setting finish_reason=length:\n=== BEGIN ===\n%s\n=== END ===\n",
+                    raw_tail.size(), cap_for_warn(raw_tail).c_str());
+            new_msg.role           = "assistant";
+            new_msg.content        = std::string(raw_tail);
+            final_parse_incomplete = true;
+            final_parse_rescued    = true;
+        }
     }
     if (new_msg.tool_calls.size() < chat_msg.tool_calls.size()) {
         // UnbiasedStrata: a re-parse that loses a tool call (the function rule is atomic, so one token the grammar
@@ -187,9 +283,15 @@ common_chat_msg task_result_state::update_chat_msg(
         // last parsed; compute_diffs would otherwise throw and the stream would end in a 500 (issue #17).
         SRV_WRN("%s chat parse dropped from %zu to %zu tool calls; %s. Raw text:\n=== BEGIN ===\n%s\n=== END ===\n",
                 is_partial ? "partial" : "final", chat_msg.tool_calls.size(), new_msg.tool_calls.size(),
-                is_partial ? "holding the delta" : "keeping the streamed calls", generated_text.c_str());
-        diffs.clear();
-        return chat_msg;
+                is_partial ? "holding the delta" : "keeping the streamed calls", cap_for_warn(generated_text).c_str());
+        if (!is_partial && final_parse_incomplete && has_non_whitespace(new_msg.content)) {
+            // Preserve the already-streamed tool calls AND surface the rescued raw tail as content
+            // with non-stop finish_reason (id:ee0a48).
+            new_msg.tool_calls = chat_msg.tool_calls;
+        } else {
+            diffs.clear();
+            return chat_msg;
+        }
     }
     // Defensive guard for string_diff (common/chat.cpp): if a parse fallback (or re-parse) produces content that
     // diverges from the already-streamed prefix (e.g. reasoning was previously stripped from generated_text),
@@ -298,6 +400,27 @@ static inline std::string stop_type_to_str(stop_type type) {
         case STOP_TYPE_WORD:  return "word";
         case STOP_TYPE_LIMIT: return "limit";
         default:              return "none";
+    }
+}
+
+void strata_record_final_parse(const server_task_result_cmpl_final & res, const task_result_state & state) {
+    const bool empty_parsed = !has_non_whitespace(res.oaicompat_msg.content) && res.oaicompat_msg.tool_calls.empty();
+    const bool count_empty  = res.n_decoded > 0 && (empty_parsed || state.final_parse_rescued);
+    if (count_empty) {
+        g_strata_empty_final_total.fetch_add(1, std::memory_order_relaxed);
+        SRV_WRN("task %d: FINAL_PARSE cmpl_id=%s EMPTY_FINAL n_decoded=%d gen_bytes=%zu "
+                "content_len=%zu reasoning_len=%zu tool_calls=%zu stop=%s incomplete=%d rescued=%d\n",
+                res.id, res.oaicompat_cmpl_id.c_str(), res.n_decoded, state.generated_text.size(),
+                res.oaicompat_msg.content.size(), res.oaicompat_msg.reasoning_content.size(),
+                res.oaicompat_msg.tool_calls.size(), stop_type_to_str(res.stop).c_str(),
+                res.final_parse_incomplete ? 1 : 0, state.final_parse_rescued ? 1 : 0);
+    } else if (res.n_decoded > 0) {
+        SRV_INF("task %d: FINAL_PARSE cmpl_id=%s n_decoded=%d gen_bytes=%zu "
+                "content_len=%zu reasoning_len=%zu tool_calls=%zu stop=%s incomplete=%d rescued=%d\n",
+                res.id, res.oaicompat_cmpl_id.c_str(), res.n_decoded, state.generated_text.size(),
+                res.oaicompat_msg.content.size(), res.oaicompat_msg.reasoning_content.size(),
+                res.oaicompat_msg.tool_calls.size(), stop_type_to_str(res.stop).c_str(),
+                res.final_parse_incomplete ? 1 : 0, state.final_parse_rescued ? 1 : 0);
     }
 }
 
@@ -464,7 +587,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
         msg.role = "assistant";
         msg.content = content;
     }
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (!final_parse_incomplete && (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS)) {
         finish_reason = msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
@@ -506,7 +629,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_chat() {
 json server_task_result_cmpl_final::to_json_oaicompat_chat_stream() {
     std::time_t t = std::time(0);
     std::string finish_reason = "length";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (!final_parse_incomplete && (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS)) {
         finish_reason = oaicompat_msg.tool_calls.empty() ? "stop" : "tool_calls";
     }
 
@@ -774,7 +897,7 @@ json server_task_result_cmpl_final::to_json_oaicompat_asr() {
 
 json server_task_result_cmpl_final::to_json_anthropic() {
     std::string stop_reason = "max_tokens";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (!final_parse_incomplete && (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS)) {
         stop_reason = oaicompat_msg.tool_calls.empty() ? "end_turn" : "tool_use";
     }
 
@@ -842,7 +965,7 @@ json server_task_result_cmpl_final::to_json_anthropic_stream() {
     json events = json::array();
 
     std::string stop_reason = "max_tokens";
-    if (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS) {
+    if (!final_parse_incomplete && (stop == STOP_TYPE_WORD || stop == STOP_TYPE_EOS)) {
         stop_reason = oaicompat_msg.tool_calls.empty() ? "end_turn" : "tool_use";
     }
 
